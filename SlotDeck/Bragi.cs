@@ -35,6 +35,7 @@ public sealed class Bragi : IDisposable
     private readonly HidDevice _dev;
     private readonly byte _subDevice;
     private byte _session;
+    private bool _resync; // a command timed out: its reply may still come, so start a new session before the next one
     private readonly SemaphoreSlim _lock = new(1, 1);
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(3);
     public Action<string>? Log { get; set; }
@@ -71,6 +72,7 @@ public sealed class Bragi : IDisposable
         RandomNumberGenerator.Fill(payload.AsSpan(1, 4));
         var resp = await RawAsync(Header(CmdSession, 0), payload);
         _session = resp.Length > 9 ? resp[9] : (byte)0;
+        _resync = false;
         Log?.Invoke($"session started, id={_session}");
     }
 
@@ -117,6 +119,31 @@ public sealed class Bragi : IDisposable
 
     private const byte Buffer0 = 0;
 
+    // First u16 of the files the keyboard can't do without: profile list, profile, key assignments, key mappings,
+    // dial modes, screen list, resource map. A write never turns one of these into another kind of file.
+    private static readonly HashSet<ushort> ProtectedTypes = [0x0013, 0xF11E, 0x002D, 0x0BAF, 0x0016, 0x0037, 0x0044];
+
+    /// <summary>The file on the buffer can't be trusted any more: close it, open it again and start over.</summary>
+    private sealed class ReopenException(string message) : Exception(message);
+
+    /// <summary>
+    /// Runs one whole open-to-close file operation, again from the start if the session was lost halfway. Resending
+    /// only the lost command could write into whatever file the buffer holds by then.
+    /// </summary>
+    private async Task<T> FileOperationAsync<T>(ushort fileId, Func<Task<T>> operation)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try { return await operation(); }
+            catch (ReopenException e)
+            {
+                Log?.Invoke($"file {fileId}: {e.Message}, attempt {attempt}");
+                if (attempt == 3) throw new BragiException($"File {fileId}: {e.Message}.");
+            }
+            finally { await UnbindAsync(); }
+        }
+    }
+
     /// <summary>Reads a whole file, or null if it doesn't exist. Holds <see cref="KeyboardLock"/>.</summary>
     public async Task<byte[]?> ReadFileAsync(ushort fileId)
     { using var held = await KeyboardLock.AcquireAsync(); return await ReadFileUnlockedAsync(fileId); }
@@ -125,9 +152,8 @@ public sealed class Bragi : IDisposable
     public async Task WriteFileAsync(ushort fileId, byte[] content)
     { using var held = await KeyboardLock.AcquireAsync(); await WriteFileUnlockedAsync(fileId, content); }
 
-    private async Task<byte[]?> ReadFileUnlockedAsync(ushort fileId)
-    {
-        try
+    private Task<byte[]?> ReadFileUnlockedAsync(ushort fileId) =>
+        FileOperationAsync<byte[]?>(fileId, async () =>
         {
             if (!await OpenFileAsync(fileId)) return null;
             var d = await CommandAsync(CmdDescribe, [Buffer0]);
@@ -140,13 +166,10 @@ public sealed class Bragi : IDisposable
                 result.AddRange(chunk.Take(Math.Min(chunk.Length, size - result.Count)));
             }
             return result.ToArray();
-        }
-        finally { await UnbindAsync(); }
-    }
+        });
 
-    private async Task WriteFileUnlockedAsync(ushort fileId, byte[] content)
-    {
-        try
+    private Task WriteFileUnlockedAsync(ushort fileId, byte[] content) =>
+        FileOperationAsync(fileId, async () =>
         {
             if (!await OpenFileAsync(fileId))
             {
@@ -154,6 +177,7 @@ public sealed class Bragi : IDisposable
                 await CommandAsync(CmdCreate, Le16(fileId));
                 if (!await OpenFileAsync(fileId)) throw new BragiException($"cannot open file {fileId} after create");
             }
+            await CheckOpenFileAsync(content);
 
             int headerSize = 4;
             int first = ReportLength - (headerSize + 5);
@@ -172,8 +196,21 @@ public sealed class Bragi : IDisposable
                 content.AsSpan(off, n).CopyTo(cont.AsSpan(1));
                 await CommandAsync(CmdWriteCont, cont);
             }
-        }
-        finally { await UnbindAsync(); }
+            return true;
+        });
+
+    /// <summary>
+    /// Last check before writing: what is open now must not be a file the keyboard depends on, unless the new content
+    /// is the same kind. 2027-01-01: the now-playing card's screen entry (for file 62) landed in the profile list (15).
+    /// </summary>
+    private async Task CheckOpenFileAsync(byte[] content)
+    {
+        var d = await CommandAsync(CmdDescribe, [Buffer0]);
+        if (BinaryPrimitives.ReadUInt32LittleEndian(d.AsSpan(2, 4)) < 2) return; // new or empty
+        ushort now = BinaryPrimitives.ReadUInt16LittleEndian(await CommandAsync(CmdRead, [Buffer0]));
+        ushort next = content.Length >= 2 ? BinaryPrimitives.ReadUInt16LittleEndian(content) : (ushort)0;
+        if (now != next && ProtectedTypes.Contains(now))
+            throw new ReopenException($"the open file is type 0x{now:X4}, not 0x{next:X4}; nothing written");
     }
 
     public async Task DeleteFileAsync(ushort fileId)
@@ -212,9 +249,18 @@ public sealed class Bragi : IDisposable
         return data;
     }
 
-    /// <summary>Sends a command, restarting the session once if it expired. Returns (status, data).</summary>
+    /// <summary>
+    /// Sends a command, restarting the session once if it expired. Returns (status, data). Commands that work on the
+    /// open file are not sent again after a restart: see <see cref="FileOperationAsync"/>.
+    /// </summary>
     private async Task<(byte status, byte[] data)> CommandWithStatusAsync(byte cmd, byte[] payload)
     {
+        bool usesOpenFile = cmd is CmdDescribe or CmdRead or CmdWriteBegin or CmdWriteCont;
+        if (_resync)
+        {
+            await StartSessionUnlockedAsync();
+            if (usesOpenFile) throw new ReopenException("session restarted");
+        }
         for (int attempt = 0; attempt < 2; attempt++)
         {
             var resp = await RawAsync(Header(cmd, _session), payload);
@@ -224,6 +270,7 @@ public sealed class Bragi : IDisposable
             {
                 Log?.Invoke($"cmd {cmd}: session {(expired ? "expired" : "invalid state")}, restarting");
                 await StartSessionUnlockedAsync();
+                if (usesOpenFile) throw new ReopenException("session restarted");
                 continue;
             }
             if (resp.Length > 1 && resp[1] != 0)
@@ -243,6 +290,9 @@ public sealed class Bragi : IDisposable
             header.CopyTo(pkt, 0);
             payload.CopyTo(pkt, header.Length);
 
+            // Replies to other programs (and to this program's other handles) pile up on this handle while it's idle.
+            // One with our session id, or a "no session", would pass for the reply to this command: drop them first.
+            _dev.FlushInput();
             using var cts = new CancellationTokenSource(Timeout);
             await _dev.WriteAsync(pkt, cts.Token);
             // Every program with the channel open (SignalRGB, Web Hub, our other apps) sees every reply, so skip
@@ -262,6 +312,7 @@ public sealed class Bragi : IDisposable
         }
         catch (OperationCanceledException)
         {
+            _resync = true;
             throw new BragiException($"command {header[3]} timed out");
         }
         finally { _lock.Release(); }
